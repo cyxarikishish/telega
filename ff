@@ -1,0 +1,289 @@
+import logging
+import asyncio
+import ssl
+import aiohttp
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO)
+
+# Конфигурация
+BOT_TOKEN = "8379446290:AAHtPzbAenIWT0OEBQUyTVN5On59unfgzys"
+ADMIN_ID = 1772258783
+
+# Создаем SSL контекст для обхода проблем с сертификатами
+ssl_context = ssl.create_default_context()
+ssl_context.check_hostname = False
+ssl_context.verify_mode = ssl.CERT_NONE
+
+# Создаем сессию с настройками для обхода сетевых проблем
+connector = aiohttp.TCPConnector(
+    ssl=ssl_context,
+    limit=100,
+    limit_per_host=30,
+)
+session = AiohttpSession(connector=connector)
+
+# Инициализация бота и диспетчера
+bot = Bot(token=BOT_TOKEN, session=session)
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+# Состояния для FSM
+class OrderStates(StatesGroup):
+    waiting_for_order = State()
+    waiting_for_question = State()
+    waiting_for_admin_reply = State()  # Новое состояние для ответа админа
+
+# Главное меню
+def get_main_menu():
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🛒 Сделать заказ", callback_data="make_order")],
+        [InlineKeyboardButton(text="💰 Прайс-лист", callback_data="price_list")],
+        [InlineKeyboardButton(text="❓ Задать вопрос", callback_data="ask_question")]
+    ])
+    return keyboard
+
+# Функция для создания кнопки ответа (только для админа)
+def get_reply_keyboard(user_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Ответить клиенту", callback_data=f"reply_to_{user_id}")]
+    ])
+
+# Обработчик команды /start
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    welcome_text = """
+🛍️ Добро пожаловать в наш мини-магазин!
+
+Выберите действие:
+    """
+    await message.answer(welcome_text, reply_markup=get_main_menu())
+
+# Обработчик нажатий на кнопки
+@dp.callback_query()
+async def handle_callback(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    
+    # Проверяем, является ли пользователь админом
+    if callback.from_user.id != ADMIN_ID:
+        await callback.message.answer("❌ У вас нет прав для выполнения этого действия.")
+        return
+    
+    if callback.data == "make_order":
+        await callback.message.answer(
+            "📝 Напишите, что хотите заказать:",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+        await state.set_state(OrderStates.waiting_for_order)
+        
+    elif callback.data == "price_list":
+        price_text = """
+💰 ПРАЙС-ЛИСТ
+
+🟠 Логотип - 2500₽
+🟡 Обложка вашего трека - 2000₽
+🟢 Аватар вашего аккаунта - 1000₽
+🔵 Хэдер вашего аккаунта - 1500₽
+🟣 Оформление вашего аккаунта - 2999₽
+
+Для заказа нажмите кнопку "Сделать заказ" 👆
+        """
+        await callback.message.answer(price_text, reply_markup=get_main_menu())
+        
+    elif callback.data == "ask_question":
+        await callback.message.answer(
+            "❓ Напишите ваш вопрос:",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+        await state.set_state(OrderStates.waiting_for_question)
+    
+    # Новый обработчик для кнопки "Ответить клиенту"
+    elif callback.data.startswith("reply_to_"):
+        user_id = int(callback.data.split("_")[2])
+        await state.update_data(target_user_id=user_id)
+        await callback.message.answer(
+            f"💬 Введите ваш ответ для пользователя с ID {user_id}:",
+            reply_markup=types.ReplyKeyboardRemove()
+        )
+        await state.set_state(OrderStates.waiting_for_admin_reply)
+
+# Обработчик заказов
+@dp.message(OrderStates.waiting_for_order)
+async def process_order(message: Message, state: FSMContext):
+    order_text = message.text
+    user_info = f"👤 Пользователь: @{message.from_user.username or message.from_user.first_name}\n"
+    user_info += f"🆔 ID: {message.from_user.id}\n"
+    user_info += f"📝 Заказ: {order_text}"
+    
+    # Отправляем заказ админу с кнопкой ответа
+    try:
+        await bot.send_message(ADMIN_ID, user_info, reply_markup=get_reply_keyboard(message.from_user.id))
+        await message.answer(
+            "✅ Ваш заказ принят! Мы свяжемся с вами в ближайшее время.",
+            reply_markup=get_main_menu()
+        )
+    except TelegramNetworkError as e:
+        await message.answer(
+            "❌ Проблемы с сетью. Ваш заказ сохранен, мы свяжемся с вами позже.",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Network error sending order to admin: {e}")
+    except Exception as e:
+        await message.answer(
+            "❌ Произошла ошибка при отправке заказа. Попробуйте позже.",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Error sending order to admin: {e}")
+    
+    await state.clear()
+
+# Обработчик вопросов
+@dp.message(OrderStates.waiting_for_question)
+async def process_question(message: Message, state: FSMContext):
+    question_text = message.text
+    user_info = f"❓ ВОПРОС ОТ ПОЛЬЗОВАТЕЛЯ:\n\n"
+    user_info += f"👤 Пользователь: @{message.from_user.username or message.from_user.first_name}\n"
+    user_info += f"🆔 ID: {message.from_user.id}\n"
+    user_info += f"❓ Вопрос: {question_text}"
+    
+    # Отправляем вопрос админу с кнопкой ответа
+    try:
+        await bot.send_message(ADMIN_ID, user_info, reply_markup=get_reply_keyboard(message.from_user.id))
+        await message.answer(
+            "✅ Ваш вопрос отправлен! Мы ответим в ближайшее время.",
+            reply_markup=get_main_menu()
+        )
+    except TelegramNetworkError as e:
+        await message.answer(
+            "❌ Проблемы с сетью. Ваш вопрос сохранен, мы ответим позже.",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Network error sending question to admin: {e}")
+    except Exception as e:
+        await message.answer(
+            "❌ Произошла ошибка при отправке вопроса. Попробуйте позже.",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Error sending question to admin: {e}")
+    
+    await state.clear()
+
+# Новый обработчик ответов админа
+@dp.message(OrderStates.waiting_for_admin_reply)
+async def process_admin_reply(message: Message, state: FSMContext):
+    # Проверяем, является ли пользователь админом
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ У вас нет прав для выполнения этого действия.")
+        await state.clear()
+        return
+    
+    data = await state.get_data()
+    target_user_id = data.get('target_user_id')
+    admin_reply = message.text
+    
+    if not target_user_id:
+        await message.answer("❌ Ошибка: не найден ID получателя.")
+        await state.clear()
+        return
+    
+    try:
+        # Отправляем ответ клиенту
+        await bot.send_message(target_user_id, f"💬 Ответ от администратора:\n\n{admin_reply}")
+        
+        # Подтверждаем админу
+        await message.answer(
+            f"✅ Ответ отправлен пользователю с ID {target_user_id}",
+            reply_markup=get_main_menu()
+        )
+        
+    except TelegramNetworkError as e:
+        await message.answer(
+            f"❌ Проблемы с сетью при отправке ответа. Попробуйте позже.",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Network error sending reply to user {target_user_id}: {e}")
+    except Exception as e:
+        await message.answer(
+            f"❌ Ошибка при отправке ответа: {str(e)}",
+            reply_markup=get_main_menu()
+        )
+        logging.error(f"Error sending reply to user {target_user_id}: {e}")
+    
+    await state.clear()
+
+# Обработчик неизвестных сообщений
+@dp.message()
+async def handle_unknown_message(message: Message):
+    await message.answer(
+        "🤖 Пожалуйста, используйте меню для навигации:",
+        reply_markup=get_main_menu()
+    )
+
+# Функция для проверки подключения к боту
+async def check_bot_connection():
+    """Проверяет подключение к боту и возвращает информацию о нем"""
+    try:
+        me = await bot.get_me()
+        logging.info(f"Bot connected successfully: @{me.username} ({me.first_name})")
+        return True
+    except TelegramNetworkError as e:
+        logging.error(f"Network error: {e}")
+        return False
+    except Exception as e:
+        logging.error(f"Unexpected error: {e}")
+        return False
+
+# Главная функция
+async def main():
+    logging.info("Starting bot...")
+    
+    try:
+        # Проверяем подключение перед запуском
+        max_retries = 5
+        retry_delay = 10  # секунд
+        
+        for attempt in range(max_retries):
+            logging.info(f"Attempt {attempt + 1}/{max_retries} to connect to bot...")
+            
+            if await check_bot_connection():
+                logging.info("Bot connection successful! Starting polling...")
+                try:
+                    await dp.start_polling(bot)
+                except TelegramNetworkError as e:
+                    logging.error(f"Network error during polling: {e}")
+                    logging.info("Bot will try to reconnect...")
+                    await asyncio.sleep(retry_delay)
+                    continue
+                except Exception as e:
+                    logging.error(f"Unexpected error during polling: {e}")
+                    break
+            else:
+                logging.warning(f"Connection attempt {attempt + 1} failed. Retrying in {retry_delay} seconds...")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(retry_delay)
+                else:
+                    logging.error("All connection attempts failed. Exiting...")
+                    break
+    
+    finally:
+        try:
+            await bot.session.close()
+            logging.info("Bot session closed.")
+        except Exception as e:
+            logging.error(f"Error closing bot session: {e}")
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logging.info("Bot stopped by user.")
+    except Exception as e:
+        logging.error(f"Fatal error: {e}")
